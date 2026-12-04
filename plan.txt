@@ -1,22 +1,12 @@
 Plan:
-Transfomer-based encoder, Plan:
+Transfomer-based encoder/decoder, Plan:
 Transfomer-based encoder and decoder of SMILES
-Predict QSAR features like MW, lipophilicity (logP), topological surface area,
+Fine tuned encoder/decoder and attached model will then predict QSAR features like MW, lipophilicity (logP), topological surface area,
 hydrogen bond donors/acceptors, rotatable bonds, pKa
 
-Datasets:
-pKA:
-- ChEMBL pKa measurements ~6-12,000 (SAMPL6, SAMPL7, SAMPL8) 
-
-logP:
-- MoleuleNet Lipophilicity 4,200
-- PHYSPROP / OPERA LogP ~14,000
-
 Synthetic:
-ZINC20 or ChEMBL SMILES corpus and use RDKit for MW, TPSA, and cLogP computation
-
-ZINC15 / ZINC 20 already has calculated MW and LogP
-QM9 PubChemQC ~130k-3M small organic molecules prelabeled with descriptors
+Use same PubChem data for this task too, use RDKit for MW, TPSA, and cLogP computation
+Dataset with 10M rows should not have the problem of data going too stale for retraining using the same data. To share this dataset need to use .gz files and generation.
 
 Future applications: 
 Molecular electron density prediction from SMILES, E(3)-equivariant neural network on DFT or wave-function calculation data, pointwise with probe-point grids
