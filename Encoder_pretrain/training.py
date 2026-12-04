@@ -1,4 +1,4 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 """Masked-LM pretraining of a small BERT on SMILES strings.
 
 Expects train.txt and val.txt (one SMILES per line) in --input_dir.
@@ -12,9 +12,12 @@ import argparse
 import copy
 import itertools
 import logging
+import math
+import os
 import re
 import shutil
 import time
+import warnings
 from pathlib import Path
 
 import matplotlib
@@ -63,6 +66,15 @@ def parse_args():
     p.add_argument("--log_every", type=int, default=100, help="Log every N training batches")
     p.add_argument("--benchmark_batches", type=int, default=20,
                    help="Batches to time before training for the estimate (0 = skip)")
+    p.add_argument("--resume", action="store_true",
+                   help="Continue from <output_dir>/checkpoint.pt if it exists")
+    p.add_argument("--ckpt_every", type=int, default=500,
+                   help="Also save a checkpoint every N training batches (0 = only at epoch end)")
+    p.add_argument("--init_from", type=Path, default=None,
+                   help="Warm start from a save_pretrained() folder (e.g. smiles_bert_best) "
+                        "when there is no checkpoint.pt")
+    p.add_argument("--completed_epochs", type=int, default=0,
+                   help="With --init_from: how many epochs those weights already trained for")
     return p.parse_args()
 
 
@@ -162,6 +174,26 @@ class SmilesDataset(Dataset):
             if mol is not None:
                 smi = Chem.MolToSmiles(mol, doRandom=True)
         return smi
+
+
+class ResumableBatchSampler:
+    """Shuffled batches whose order depends only on (seed, epoch), so a resumed run can
+    skip the batches it already trained on without loading them."""
+
+    def __init__(self, n: int, batch_size: int, seed: int):
+        self.n, self.batch_size, self.seed = n, batch_size, seed
+        self.epoch = 0
+        self.start_batch = 0
+
+    def __len__(self):  # full epoch length, regardless of start_batch
+        return math.ceil(self.n / self.batch_size)
+
+    def __iter__(self):
+        g = torch.Generator().manual_seed(self.seed + self.epoch)
+        perm = torch.randperm(self.n, generator=g).tolist()
+        bs = self.batch_size
+        batches = [perm[i:i + bs] for i in range(0, self.n, bs)]
+        yield from batches[self.start_batch:]
 
 
 def mask_tokens(
@@ -326,13 +358,16 @@ def run_batch(batch: dict, model: BertForMaskedLM, device: str) -> torch.Tensor:
     return out.loss
 
 
-def train_one_epoch(model, loader, optimizer, scheduler, device, epoch, epochs, log_every):
+def train_one_epoch(model, loader, optimizer, scheduler, device, epoch, epochs, log_every,
+                    start_batch=0, loss_sum=0.0, ckpt_every=0, save_fn=None):
+    """Train one epoch. start_batch/loss_sum let a resumed run continue mid-epoch (the
+    loader's sampler must already be set to skip those batches)."""
     model.train()
     n_batches = len(loader)
-    total = 0.0
+    total = loss_sum
     timer = BatchTimer()
     timer.start()
-    for i, batch in enumerate(loader, 1):
+    for i, batch in enumerate(loader, start_batch + 1):
         optimizer.zero_grad(set_to_none=True)
         loss = run_batch(batch, model, device)
         loss.backward()
@@ -349,6 +384,8 @@ def train_one_epoch(model, loader, optimizer, scheduler, device, epoch, epochs, 
                 f"loss {total / i:.4f} | lr {scheduler.get_last_lr()[0]:.2e} | "
                 f"{avg:.3f}s/batch | epoch ETA {fmt_time(avg * (n_batches - i))}"
             )
+        if save_fn and ckpt_every and i % ckpt_every == 0 and i < n_batches:
+            save_fn(epoch, i, total)
     return total / n_batches, timer.mean
 
 
@@ -473,17 +510,17 @@ def main():
     train_ds = SmilesDataset(train_smiles, randomize=True)
     val_ds = SmilesDataset(val_smiles, randomize=False)
 
-    loader_kwargs = dict(
-        batch_size=args.batch_size,
+    worker_kwargs = dict(
         num_workers=args.num_workers,
         persistent_workers=args.num_workers > 0,
     )
-    train_loader = DataLoader(train_ds, shuffle=True,
+    sampler = ResumableBatchSampler(len(train_ds), args.batch_size, args.seed)
+    train_loader = DataLoader(train_ds, batch_sampler=sampler,
                               collate_fn=MaskedSmilesCollator(tok, args.max_len, seed=None),
-                              **loader_kwargs)
-    val_loader = DataLoader(val_ds, shuffle=False,
+                              **worker_kwargs)
+    val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False,
                             collate_fn=MaskedSmilesCollator(tok, args.max_len, seed=0),
-                            **loader_kwargs)
+                            **worker_kwargs)
     n_train, n_val = len(train_loader), len(val_loader)
     logger.info(f"{n_train} train batches, {n_val} val batches (batch size {args.batch_size})")
 
@@ -516,8 +553,76 @@ def main():
         optimizer, num_warmup_steps=int(0.06 * total_steps), num_training_steps=total_steps
     )
 
+    # ---------- Checkpoint / resume ----------
+    ckpt_path = args.output_dir / "checkpoint.pt"
+    settings = dict(epochs=args.epochs, batch_size=args.batch_size,
+                    max_len=args.max_len, learn_rate=args.learn_rate)
+    train_losses, val_losses = [], []
+    best_val = float("inf")
+    start_epoch, start_batch, loss_sum = 1, 0, 0.0
+    resumed = False
+
+    def save_checkpoint(epoch, batch, loss_sum_):
+        """Atomic save: write a temp file, then rename over the old checkpoint."""
+        state = {
+            "model": model.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "scheduler": scheduler.state_dict(),
+            "settings": settings,
+            "epoch": epoch, "batch": batch, "loss_sum": loss_sum_,
+            "train_losses": train_losses, "val_losses": val_losses, "best_val": best_val,
+        }
+        tmp = ckpt_path.with_name(ckpt_path.name + ".tmp")
+        torch.save(state, tmp)
+        os.replace(tmp, ckpt_path)
+
+    if args.resume and ckpt_path.is_file():
+        ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)  # our own file
+        mismatched = {k: (ckpt["settings"].get(k), v) for k, v in settings.items()
+                      if ckpt["settings"].get(k) != v}
+        if mismatched:
+            logger.error(f"Checkpoint settings differ (checkpoint, now): {mismatched}. "
+                         "Use the original values, or run without --resume.")
+            raise SystemExit(1)
+        model.load_state_dict(ckpt["model"])
+        optimizer.load_state_dict(ckpt["optimizer"])
+        scheduler.load_state_dict(ckpt["scheduler"])
+        train_losses, val_losses = ckpt["train_losses"], ckpt["val_losses"]
+        best_val = ckpt["best_val"]
+        start_epoch, start_batch, loss_sum = ckpt["epoch"], ckpt["batch"], ckpt["loss_sum"]
+        resumed = True
+        logger.info(f"Resumed from {ckpt_path}: epoch {start_epoch}, batch {start_batch}/{n_train}, "
+                    f"best val {best_val:.4f}")
+    elif args.init_from:
+        if not 0 <= args.completed_epochs < args.epochs:
+            logger.error("--completed_epochs must be >= 0 and less than --epochs")
+            raise SystemExit(1)
+        loaded = BertForMaskedLM.from_pretrained(args.init_from)
+        model.load_state_dict(loaded.state_dict())
+        del loaded
+        # AdamW moments weren't saved by the old run, but the LR schedule can be fast-forwarded
+        steps_done = args.completed_epochs * n_train
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            scheduler.last_epoch = steps_done - 1
+            scheduler.step()
+        # Re-measure val loss so a worse later epoch can't overwrite this "best" model
+        best_val, _ = evaluate(model, val_loader, device)
+        train_losses = [float("nan")] * args.completed_epochs  # keeps plot x-axis correct
+        val_losses = [float("nan")] * args.completed_epochs
+        if val_losses:
+            val_losses[-1] = best_val
+        start_epoch = args.completed_epochs + 1
+        resumed = True
+        logger.info(f"Warm start from {args.init_from}: val loss {best_val:.4f}, "
+                    f"LR schedule at step {steps_done}, continuing at epoch {start_epoch}")
+    elif args.resume:
+        logger.warning("--resume given but no checkpoint found; starting fresh")
+    elif ckpt_path.is_file():
+        logger.warning(f"{ckpt_path} exists and will be overwritten (use --resume to continue from it)")
+
     # ---------- Time estimate ----------
-    if args.benchmark_batches > 0:
+    if args.benchmark_batches > 0 and not resumed:
         logger.info(f"Benchmarking {args.benchmark_batches} batches (on a throwaway model copy)")
         train_t, val_t = benchmark(model, train_loader, val_loader, device, args.benchmark_batches)
         if train_t and val_t:
@@ -526,23 +631,30 @@ def main():
             logger.warning("Not enough batches to benchmark; skipping initial estimate")
 
     # ---------- Training ----------
-    logger.info("Beginning training")
-    train_losses, val_losses = [], []
-    best_val = float("inf")
+    logger.info(f"Resuming training at epoch {start_epoch}, batch {start_batch}" if resumed
+                else "Beginning training")
+    if start_epoch > args.epochs:
+        logger.info("Checkpoint is already at the final epoch; nothing left to train")
     best_dir = args.output_dir / "smiles_bert_best"
     start = time.perf_counter()
 
     try:
-        for epoch in range(1, args.epochs + 1):
+        for epoch in range(start_epoch, args.epochs + 1):
             ep_start = time.perf_counter()
-            tr, train_t = train_one_epoch(model, train_loader, optimizer, scheduler,
-                                          device, epoch, args.epochs, args.log_every)
+            first = epoch == start_epoch  # only the first epoch can be a partial, resumed one
+            sampler.epoch = epoch
+            sampler.start_batch = start_batch if first else 0
+            tr, train_t = train_one_epoch(
+                model, train_loader, optimizer, scheduler, device, epoch, args.epochs,
+                args.log_every, start_batch=sampler.start_batch,
+                loss_sum=loss_sum if first else 0.0,
+                ckpt_every=args.ckpt_every, save_fn=save_checkpoint)
             va, val_t = evaluate(model, val_loader, device)
             train_losses.append(tr)
             val_losses.append(va)
 
             ep_time = time.perf_counter() - ep_start
-            remaining = (args.epochs - epoch) * ep_time
+            remaining = (args.epochs - epoch) * (train_t * n_train + val_t * n_val)
             logger.info(
                 f"Epoch {epoch:2d}/{args.epochs} done | train loss {tr:.4f} | val loss {va:.4f} | "
                 f"epoch time {fmt_time(ep_time)} | elapsed {fmt_time(time.perf_counter() - start)} | "
@@ -554,10 +666,12 @@ def main():
                 model.save_pretrained(best_dir)
                 shutil.copy(vocab_path, best_dir / "vocab.txt")
                 logger.info(f"New best val loss {va:.4f}; saved to {best_dir}")
+
+            save_checkpoint(epoch + 1, 0, 0.0)  # next run starts at the top of the next epoch
     except KeyboardInterrupt:
         logger.warning("Interrupted by user; saving loss curve for completed epochs")
 
-    logger.info(f"Total training time: {fmt_time(time.perf_counter() - start)}")
+    logger.info(f"Training time this session: {fmt_time(time.perf_counter() - start)}")
     if train_losses:
         plot_losses(train_losses, val_losses, args.output_dir / "loss_curve.png")
         logger.info(f"Saved loss curve to {args.output_dir / 'loss_curve.png'}")
