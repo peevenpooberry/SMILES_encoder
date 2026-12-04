@@ -1,0 +1,91 @@
+# ==========================================
+# 1. Python & Environments
+# ==========================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.venv/
+venv/
+env/
+ENV/
+.env
+*.env
+
+# Jupyter & Testing
+.ipynb_checkpoints/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# ==========================================
+# 2. VS Code & OS Files
+# ==========================================
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+*.code-workspace
+.history/
+.DS_Store
+Thumbs.db
+
+# ==========================================
+# 3. Biology, Genomics & Structural Data
+# ==========================================
+# Raw sequences & alignments (often gigabytes in size)
+*.fastq
+*.fastq.gz
+*.fq
+*.fq.gz
+*.bam
+*.bam.bai
+*.cram
+*.crai
+*.sam
+*.vcf
+*.vcf.gz
+*.bcf
+*.bcf.csi
+*.tbi
+
+# Reference genomes & index files
+*.fa.fai
+*.fa.dict
+*.fasta.fai
+*.fna.fai
+*.gtf.gz
+*.gff.gz
+
+# Protein structures & molecular dynamics trajectories
+# (Uncomment *.pdb or *.cif if you download bulk structures via scripts)
+# *.pdb
+# *.cif
+*.ent
+*.dcd
+*.xtc
+*.trr
+*.traj
+*.dssp
+
+# Machine learning / Protein language model weights & caches
+*.pt
+*.pth
+*.safetensors
+*.ckpt
+*.onnx
+*.h5
+*.hdf5
+
+# Common bioinformatics pipeline & tool outputs
+.snakemake/
+.nextflow/
+.nextflow.log*
+work/
+results/*
+!results/.gitkeep
+data/raw/*
+!data/raw/.gitkeep
